@@ -1,0 +1,2 @@
+confluent-kafka==2.13.0
+pytest==9.0.2

@@ -1,0 +1,109 @@
+services:
+  kafka:
+    image: confluentinc/cp-kafka:latest
+    ports:
+      # 9092 - для подключения с хоста (localhost)
+      - "9092:9092"
+    environment:
+      # KRaft mode (cp-kafka:latest требует KAFKA_PROCESS_ROLES)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_LISTENERS: "PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: "/tmp/kraft-combined-logs"
+      CLUSTER_ID: "UKRnkuAoSqKmE_zqecaDqA"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  kafka-init:
+    image: confluentinc/cp-kafka:latest
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: >
+      bash -lc "
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orderlog --partitions 6 --replication-factor 1;
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orderlog_progress --partitions 1 --replication-factor 1 --config cleanup.policy=compact;
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orderlog_state --partitions 6 --replication-factor 1 --config cleanup.policy=compact;
+      kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orderlog_dlq --partitions 6 --replication-factor 1
+      "
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./api:/app/api
+      - ./shared:/app/shared
+      - ./data:/data:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+      - ORDERLOG_DIR=/data
+    command: >
+      uvicorn main:app --host 0.0.0.0 --port 8000
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2).read()\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  kafka-transport:
+    build:
+      context: .
+      dockerfile: kafka_transport/Dockerfile
+    restart: unless-stopped
+    volumes:
+      - ./kafka_transport:/app/kafka_transport
+      - ./shared:/app/shared
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_started
+      api:
+        condition: service_healthy
+    environment:
+      - PYTHONUNBUFFERED=1
+      - API_BASE_URL=http://api:8000
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KAFKA_TOPIC=orderlog
+
+  consumer:
+    build:
+      context: .
+      dockerfile: consumer/Dockerfile
+    restart: unless-stopped
+    volumes:
+      - ./consumer:/app/consumer
+      - ./shared:/app/shared
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_started
+    environment:
+      - PYTHONUNBUFFERED=1
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - KAFKA_TOPIC=orderlog
+      - KAFKA_STATE_TOPIC=orderlog_state
+      - KAFKA_DLQ_TOPIC=orderlog_dlq
