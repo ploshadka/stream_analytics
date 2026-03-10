@@ -88,6 +88,7 @@ def _process_loop(
     while True:
         msg = consumer.poll(1.0)
         if msg is None:
+            _commit_offsets_if_ready(consumer, runtime_state)
             continue
         if msg.error():
             logger.error("kafka_error", extra={"error": str(msg.error())})
@@ -240,6 +241,14 @@ def _should_skip_pos(state: ConsumerState, stream: str, pos: int) -> bool:
 def _commit_offsets_if_needed(consumer: Consumer, state: ConsumerState) -> None:
     """Коммитит offsets, когда пора: >=1000 сообщений или >=1 сек с прошлого коммита."""
     state.since_commit += 1
+    _commit_offsets_if_ready(consumer, state)
+
+
+def _commit_offsets_if_ready(consumer: Consumer, state: ConsumerState) -> None:
+    """Коммитит накопленные offsets по лимиту сообщений или после короткого idle."""
+    if state.since_commit <= 0:
+        return
+
     now = time.monotonic()
     if state.since_commit >= 1000 or (now - state.last_commit_at) >= 1.0:
         consumer.commit(asynchronous=True)
